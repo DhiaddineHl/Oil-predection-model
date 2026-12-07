@@ -61,6 +61,7 @@ class ModelRegistry:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.feature_columns: list[str] = []
         self.seq_len: int = settings.seq_len_default
+        self.scaler = None
         self.rf = None
         self.deep: dict[str, torch.nn.Module] = {}
         self.tft: TemporalFusionTransformer | None = None
@@ -74,6 +75,21 @@ class ModelRegistry:
         if feat_path.exists():
             self.feature_columns = json.loads(feat_path.read_text())
             logger.info("Loaded %d feature columns", len(self.feature_columns))
+
+        scaler_path = settings.model_dir / "scaler.pkl"
+        if scaler_path.exists():
+            bundle = joblib.load(scaler_path)
+            scaler_columns = bundle["feature_columns"]
+            if not self.feature_columns:
+                self.feature_columns = scaler_columns
+            if scaler_columns == self.feature_columns:
+                self.scaler = bundle["scaler"]
+                logger.info("Loaded feature scaler from %s", scaler_path)
+            else:
+                logger.error(
+                    "Scaler columns do not match feature_names.json; "
+                    "rebuild the dataset and retrain."
+                )
 
         # Random Forest baseline
         rf_path = settings.model_dir / "baseline_rf.pkl"
@@ -132,6 +148,15 @@ class ModelRegistry:
         self.loaded.append("naive")
 
     # ----- Predictions ------------------------------------------------------
+    def scale(self, sequence: np.ndarray) -> np.ndarray:
+        """Standardise a raw sequence the same way as the training data."""
+        if self.scaler is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Feature scaler not loaded. Run `python -m src.data.build_dataset`.",
+            )
+        return self.scaler.transform(sequence)
+
     def predict_naive(self, sequence: np.ndarray) -> float:
         """Naive persistence on a *raw* (unscaled) sequence — uses the last
         observation's price column as the next-day prediction."""
@@ -144,14 +169,14 @@ class ModelRegistry:
     def predict_rf(self, sequence: np.ndarray) -> float:
         if self.rf is None:
             raise HTTPException(status_code=503, detail="Random Forest model not loaded.")
-        last_row = sequence[-1].reshape(1, -1)
+        last_row = self.scale(sequence[-1:])
         return float(self.rf.predict(last_row)[0])
 
     def predict_deep(self, name: str, sequence: np.ndarray) -> float:
         model = self.deep.get(name)
         if model is None:
             raise HTTPException(status_code=503, detail=f"Deep model {name!r} not loaded.")
-        x = torch.from_numpy(sequence.astype(np.float32)).unsqueeze(0).to(self.device)
+        x = torch.from_numpy(self.scale(sequence).astype(np.float32)).unsqueeze(0).to(self.device)
         with torch.no_grad():
             pred = model(x).cpu().numpy().reshape(-1)
         return float(pred[0])
@@ -159,7 +184,7 @@ class ModelRegistry:
     def predict_tft(self, sequence: np.ndarray) -> dict[str, float]:
         if self.tft is None:
             raise HTTPException(status_code=503, detail="TFT model not loaded.")
-        x = torch.from_numpy(sequence.astype(np.float32)).unsqueeze(0).to(self.device)
+        x = torch.from_numpy(self.scale(sequence).astype(np.float32)).unsqueeze(0).to(self.device)
         with torch.no_grad():
             preds = self.tft(x).cpu().numpy().reshape(-1)
         out = {f"q{int(q*100)}": float(p) for q, p in zip(self.tft_quantiles, preds)}
@@ -176,7 +201,10 @@ class PredictionRequest(BaseModel):
     model: str = Field(..., description="naive | rf | bilstm | cnn_gru | tft")
     sequence: list[list[float]] = Field(
         ...,
-        description="Last `seq_len` rows of feature vectors (shape: seq_len x n_features).",
+        description=(
+            "Last `seq_len` rows of raw (unscaled) feature vectors "
+            "(shape: seq_len x n_features). Scaling is applied by the API."
+        ),
     )
 
 
